@@ -99,14 +99,13 @@ static void printStatus(io_service_t svc) {
 }
 
 static int targetPctForTemp(uint32_t temp, int prevPct) {
-    // Quiet curve with 3C hysteresis
-    if (temp >= 85) return 100;
-    if (temp >= 78) return (prevPct == 100 && temp >= 82) ? 100 : 80;
-    if (temp >= 68) return (prevPct >= 80 && temp >= 75) ? 80 : 55;
-    if (temp >= 58) return (prevPct >= 55 && temp >= 65) ? 55 : 35;
-    if (temp >= 50) return (prevPct >= 35 && temp >= 55) ? 35 : 22;
-    if (prevPct >= 22 && temp >= 47) return 22;
-    return 0;
+    // Quiet curve with 3C hysteresis (always keep a 12% baseline)
+    if (temp >= 85) return 90;
+    if (temp >= 76) return (prevPct >= 90 && temp >= 82) ? 90 : 50;
+    if (temp >= 68) return (prevPct >= 50 && temp >= 73) ? 50 : 28;
+    if (temp >= 58) return (prevPct >= 28 && temp >= 65) ? 28 : 18;
+    if (prevPct >= 18 && temp >= 55) return 18;
+    return 12;
 }
 
 static void printUsage(const char* prog) {

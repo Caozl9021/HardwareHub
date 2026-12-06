@@ -9,6 +9,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
+#include <csignal>
+#include <cstdint>
+#include <cstring>
+#include <deque>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -31,10 +36,11 @@ struct SystemTelemetry {
     int f2Pct = 0;
     int man1 = 30;
     int man2 = 30;
-    std::vector<CurvePt> curve = {{48, 0}, {55, 22}, {65, 40}, {75, 65}, {85, 100}};
+    std::vector<CurvePt> curve = {{40, 12}, {58, 18}, {68, 28}, {76, 50}, {85, 90}};
 
     double cpuUsagePct = 0.0;
     int igpuUsagePct = 0;
+    bool dgpuPresent = false;
     int dgpuUsagePct = 0;
     int dgpuTemp = 0;
     double memUsedGB = 0.0;
@@ -48,6 +54,12 @@ struct SystemTelemetry {
 static std::string sendDaemonCmd(const std::string& cmd) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return "";
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+    timeval tv{0, 500000}; // 500ms timeout
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path, kSockPathReal, sizeof(addr.sun_path) - 1);
@@ -56,7 +68,10 @@ static std::string sendDaemonCmd(const std::string& cmd) {
         return "";
     }
     std::string msg = cmd + "\n";
-    write(fd, msg.data(), msg.size());
+    if (write(fd, msg.data(), msg.size()) < 0) {
+        close(fd);
+        return "";
+    }
     char buf[1024];
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
@@ -82,8 +97,10 @@ static bool readFallbackIOReg(SystemTelemetry& st) {
         return val;
     };
 
-    st.cpuTemp = readInt(CFSTR("CPU_Temp1"));
-    st.gpuTemp = readInt(CFSTR("DEVT_Fan2Temp"));
+    int cpuT1 = readInt(CFSTR("CPU_Temp1"));
+    int fan2T = readInt(CFSTR("DEVT_Fan2Temp"));
+    st.cpuTemp = std::max(cpuT1, fan2T);
+    st.gpuTemp = readInt(CFSTR("GPU_Temp1"));
     st.f1Rpm = readInt(CFSTR("DEVT_Fan1RPM"));
     st.f2Rpm = readInt(CFSTR("DEVT_Fan2RPM"));
     int d1 = readInt(CFSTR("DEVT_Fan1Duty"));
@@ -92,6 +109,72 @@ static bool readFallbackIOReg(SystemTelemetry& st) {
     st.f2Pct = (d2 * 100 + 127) / 255;
     IOObjectRelease(svc);
     return true;
+}
+
+static int sampleAppleSmcCpuTemp() {
+    struct SMCKeyData_vers_t { uint8_t major, minor, build, reserved, release[2]; };
+    struct SMCKeyData_pLimitData_t { uint16_t version, length; uint32_t cpuPLimit, gpuPLimit, memPLimit; };
+    struct SMCKeyData_keyInfo_t { uint32_t dataSize, dataType; uint8_t dataAttributes; };
+    struct SMCKeyData_t {
+        uint32_t key;
+        SMCKeyData_vers_t vers;
+        SMCKeyData_pLimitData_t pLimitData;
+        SMCKeyData_keyInfo_t keyInfo;
+        uint8_t result, status, data8;
+        uint32_t data32;
+        uint8_t bytes[32];
+    };
+
+    auto strToKey = [](const char* s) -> uint32_t {
+        return (static_cast<uint32_t>(static_cast<uint8_t>(s[0])) << 24) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(s[1])) << 16) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(s[2])) << 8) |
+               static_cast<uint32_t>(static_cast<uint8_t>(s[3]));
+    };
+
+    CFMutableDictionaryRef matching = IOServiceMatching("AppleSMC");
+    if (!matching) return 0;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+    if (svc == IO_OBJECT_NULL) return 0;
+
+    io_connect_t conn = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) return 0;
+
+    int resultTemp = 0;
+    const uint32_t sp78Type = strToKey("sp78");
+    for (const char* keyName : {"TC0P", "TC0D", "TC0E", "TC0F"}) {
+        SMCKeyData_t in{}, out{};
+        size_t outSz = sizeof(out);
+        in.key = strToKey(keyName);
+        in.data8 = 9; // kSMCGetKeyInfo
+        if (IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &out, &outSz) != KERN_SUCCESS ||
+            out.result != 0 || out.keyInfo.dataSize != 2 || out.keyInfo.dataType != sp78Type) {
+            continue;
+        }
+
+        std::memset(&in, 0, sizeof(in));
+        std::memset(&out, 0, sizeof(out));
+        in.key = strToKey(keyName);
+        in.keyInfo.dataSize = 2;
+        in.data8 = 5; // kSMCReadKey
+        outSz = sizeof(out);
+        if (IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &out, &outSz) != KERN_SUCCESS ||
+            out.result != 0) {
+            continue;
+        }
+
+        int16_t raw = static_cast<int16_t>((static_cast<uint16_t>(out.bytes[0]) << 8) | out.bytes[1]);
+        double celsius = raw / 256.0;
+        if (celsius > 0.0 && celsius < 120.0) {
+            resultTemp = static_cast<int>(std::lround(celsius));
+            break;
+        }
+    }
+
+    IOServiceClose(conn);
+    return resultTemp;
 }
 
 static double sampleCpuUsage() {
@@ -148,20 +231,22 @@ static void sampleGpus(SystemTelemetry& st) {
         io_name_t clsName{};
         IOObjectGetClass(obj, clsName);
         CFTypeRef statsRef = IORegistryEntryCreateCFProperty(obj, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
-        if (statsRef && CFGetTypeID(statsRef) == CFDictionaryGetTypeID()) {
-            CFDictionaryRef dict = static_cast<CFDictionaryRef>(statsRef);
-            if (std::strstr(clsName, "NV") != nullptr) {
+        if (std::strstr(clsName, "NV") != nullptr || std::strstr(clsName, "GeForce") != nullptr) {
+            st.dgpuPresent = true;
+            if (statsRef && CFGetTypeID(statsRef) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef dict = static_cast<CFDictionaryRef>(statsRef);
                 int dev = readDictInt(dict, CFSTR("Device Utilization %"));
                 int core = readDictInt(dict, CFSTR("GPU Core Utilization %"));
                 int vid = readDictInt(dict, CFSTR("GPU Video Engine Utilization %"));
                 st.dgpuUsagePct = std::clamp(std::max({dev, core, vid}), 0, 100);
                 int t = readDictInt(dict, CFSTR("Temperature(C)"));
                 if (t > 0) st.dgpuTemp = t;
-            } else {
-                int dev = readDictInt(dict, CFSTR("Device Utilization %"));
-                if (dev == 0) dev = readDictInt(dict, CFSTR("GPU Activity(%)"));
-                st.igpuUsagePct = std::clamp(dev, 0, 100);
             }
+        } else if (statsRef && CFGetTypeID(statsRef) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef dict = static_cast<CFDictionaryRef>(statsRef);
+            int dev = readDictInt(dict, CFSTR("Device Utilization %"));
+            if (dev == 0) dev = readDictInt(dict, CFSTR("GPU Activity(%)"));
+            st.igpuUsagePct = std::clamp(dev, 0, 100);
         }
         if (statsRef) CFRelease(statsRef);
         IOObjectRelease(obj);
@@ -242,45 +327,111 @@ static SystemTelemetry queryAllTelemetry() {
 
     st.cpuUsagePct = sampleCpuUsage();
     sampleGpus(st);
+    if (int smcCpuTemp = sampleAppleSmcCpuTemp(); smcCpuTemp > 0) {
+        st.cpuTemp = smcCpuTemp;
+    }
     sampleMemory(st);
     sampleDisk(st);
     return st;
 }
 
 static NSColor* tempColor(int temp) {
-    if (temp >= 78) return [NSColor systemRedColor];
-    if (temp >= 62) return [NSColor systemOrangeColor];
+    if (temp >= 80) return [NSColor systemRedColor];
+    if (temp >= 65) return [NSColor systemOrangeColor];
     return [NSColor labelColor];
 }
 
-// Clean flat card view
-@interface FlatCardView : NSView
-@property (assign) double barFraction;
+static int evalCurveLocal(const std::vector<CurvePt>& pts, int temp) {
+    if (pts.empty()) return 0;
+    if (temp <= pts.front().temp) return pts.front().pct;
+    if (temp >= pts.back().temp) return pts.back().pct;
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        if (temp >= pts[i].temp && temp <= pts[i + 1].temp) {
+            int dt = pts[i + 1].temp - pts[i].temp;
+            if (dt <= 0) return pts[i + 1].pct;
+            int dp = pts[i + 1].pct - pts[i].pct;
+            return pts[i].pct + (dp * (temp - pts[i].temp) + dt / 2) / dt;
+        }
+    }
+    return pts.back().pct;
+}
+
+static NSInteger matchingPresetIndex(const std::vector<CurvePt>& pts) {
+    auto eq = [&](const std::vector<CurvePt>& target) -> bool {
+        if (pts.size() != target.size()) return false;
+        for (size_t i = 0; i < pts.size(); ++i) {
+            if (pts[i].temp != target[i].temp || pts[i].pct != target[i].pct) return false;
+        }
+        return true;
+    };
+    if (eq({{40, 12}, {58, 18}, {68, 28}, {76, 50}, {85, 90}})) return 0;
+    if (eq({{42, 20}, {55, 35}, {65, 55}, {75, 80}, {85, 100}})) return 1;
+    if (eq({{35, 35}, {50, 55}, {65, 80}, {75, 100}})) return 2;
+    return -1;
+}
+
+// Lightweight progress bar view for multi-metric cards
+@interface BarMeterView : NSView
+@property (assign) double fraction;
 @property (strong) NSColor* barColor;
 @end
 
-@implementation FlatCardView
+@implementation BarMeterView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    CGFloat r = b.size.height / 2.0;
+    NSBezierPath* track = [NSBezierPath bezierPathWithRoundedRect:b xRadius:r yRadius:r];
+    [[[NSColor separatorColor] colorWithAlphaComponent:0.22] setFill];
+    [track fill];
+
+    double frac = std::clamp(self.fraction, 0.0, 1.0);
+    if (frac > 0.0) {
+        NSRect fill = NSMakeRect(0, 0, std::max(b.size.height, b.size.width * frac), b.size.height);
+        NSBezierPath* fillPath = [NSBezierPath bezierPathWithRoundedRect:fill xRadius:r yRadius:r];
+        [(self.barColor ? self.barColor : [NSColor systemBlueColor]) setFill];
+        [fillPath fill];
+    }
+}
+@end
+
+// Crisp macOS Stats/iStat-style surface card
+@interface MonitorCardView : NSView
+@property (assign) double barFraction;
+@property (strong) NSColor* barColor;
+@property (assign) CGFloat barInsetY;
+@end
+
+@implementation MonitorCardView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        _barInsetY = 9.0;
+    }
+    return self;
+}
+
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
-    NSBezierPath* bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:10 yRadius:10];
-    [[[NSColor controlBackgroundColor] colorWithAlphaComponent:0.55] setFill];
+    NSBezierPath* bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:11 yRadius:11];
+    [[[NSColor controlBackgroundColor] colorWithAlphaComponent:0.68] setFill];
     [bg fill];
-    [[[NSColor separatorColor] colorWithAlphaComponent:0.25] setStroke];
+    [[[NSColor separatorColor] colorWithAlphaComponent:0.28] setStroke];
     bg.lineWidth = 0.75;
     [bg stroke];
 
     if (self.barColor) {
-        CGFloat barW = b.size.width - 24;
-        NSRect track = NSMakeRect(12, 8, barW, 3.5);
-        NSBezierPath* trackPath = [NSBezierPath bezierPathWithRoundedRect:track xRadius:1.75 yRadius:1.75];
-        [[[NSColor separatorColor] colorWithAlphaComponent:0.25] setFill];
+        CGFloat barW = b.size.width - 20;
+        NSRect track = NSMakeRect(10, self.barInsetY, barW, 4);
+        NSBezierPath* trackPath = [NSBezierPath bezierPathWithRoundedRect:track xRadius:2 yRadius:2];
+        [[[NSColor separatorColor] colorWithAlphaComponent:0.22] setFill];
         [trackPath fill];
 
         double frac = std::clamp(self.barFraction, 0.0, 1.0);
         if (frac > 0.0) {
-            NSRect fill = NSMakeRect(12, 8, std::max(4.0, barW * frac), 3.5);
-            NSBezierPath* fillPath = [NSBezierPath bezierPathWithRoundedRect:fill xRadius:1.75 yRadius:1.75];
+            NSRect fill = NSMakeRect(10, self.barInsetY, std::max(4.0, barW * frac), 4);
+            NSBezierPath* fillPath = [NSBezierPath bezierPathWithRoundedRect:fill xRadius:2 yRadius:2];
             [self.barColor setFill];
             [fillPath fill];
         }
@@ -288,26 +439,142 @@ static NSColor* tempColor(int temp) {
 }
 @end
 
+// Live history sparkline (Stats / iStat Menus style)
+@interface SparklineView : NSView
+@property (strong) NSColor* lineColor;
+@property (assign) BOOL inactive;
+@end
+
+@implementation SparklineView {
+    std::deque<double> _values;
+}
+
+- (void)pushValue:(double)norm {
+    double clamped = std::clamp(norm, 0.0, 1.0);
+    _values.push_back(clamped);
+    while (_values.size() > 30) {
+        _values.pop_front();
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)clearValues {
+    _values.clear();
+    [self setNeedsDisplay:YES];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath* box = [NSBezierPath bezierPathWithRoundedRect:b xRadius:6 yRadius:6];
+    [[[NSColor tertiaryLabelColor] colorWithAlphaComponent:0.07] setFill];
+    [box fill];
+
+    CGFloat padX = 4.0, padY = 4.0;
+    CGFloat w = b.size.width - padX * 2;
+    CGFloat h = b.size.height - padY * 2;
+    if (w <= 2 || h <= 2) return;
+
+    if (self.inactive || _values.empty()) {
+        NSBezierPath* dash = [NSBezierPath bezierPath];
+        [dash moveToPoint:NSMakePoint(padX, padY + 2)];
+        [dash lineToPoint:NSMakePoint(padX + w, padY + 2)];
+        CGFloat pattern[2] = {3.0, 3.0};
+        [dash setLineDash:pattern count:2 phase:0.0];
+        [[[NSColor tertiaryLabelColor] colorWithAlphaComponent:0.4] setStroke];
+        dash.lineWidth = 1.0;
+        [dash stroke];
+        return;
+    }
+
+    NSColor* accent = self.lineColor ? self.lineColor : [NSColor systemBlueColor];
+    NSBezierPath* line = [NSBezierPath bezierPath];
+    NSBezierPath* area = [NSBezierPath bezierPath];
+
+    size_t n = _values.size();
+    CGFloat stepX = (n > 1) ? (w / static_cast<CGFloat>(n - 1)) : w;
+    CGFloat startX = (n == 1) ? (padX + w) : (padX + (30 - n) * (w / 29.0));
+    if (n >= 2) {
+        startX = padX;
+        stepX = w / static_cast<CGFloat>(n - 1);
+    }
+
+    CGFloat firstX = (n == 1) ? padX : startX;
+    CGFloat firstY = padY + static_cast<CGFloat>(_values.front()) * h;
+    [line moveToPoint:NSMakePoint(firstX, firstY)];
+    [area moveToPoint:NSMakePoint(firstX, padY)];
+    [area lineToPoint:NSMakePoint(firstX, firstY)];
+
+    CGFloat lastX = firstX, lastY = firstY;
+    for (size_t i = 1; i < n; ++i) {
+        CGFloat px = startX + static_cast<CGFloat>(i) * stepX;
+        CGFloat py = padY + static_cast<CGFloat>(_values[i]) * h;
+        [line lineToPoint:NSMakePoint(px, py)];
+        [area lineToPoint:NSMakePoint(px, py)];
+        lastX = px;
+        lastY = py;
+    }
+    if (n == 1) {
+        lastX = padX + w;
+        [line lineToPoint:NSMakePoint(lastX, firstY)];
+        [area lineToPoint:NSMakePoint(lastX, firstY)];
+    }
+
+    [area lineToPoint:NSMakePoint(lastX, padY)];
+    [area closePath];
+
+    NSGradient* grad = [[NSGradient alloc]
+        initWithStartingColor:[accent colorWithAlphaComponent:0.26]
+                  endingColor:[accent colorWithAlphaComponent:0.02]];
+    [grad drawInBezierPath:area angle:-90];
+
+    [accent setStroke];
+    line.lineWidth = 1.5;
+    line.lineJoinStyle = NSLineJoinStyleRound;
+    [line stroke];
+
+    NSBezierPath* dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(lastX - 2.2, lastY - 2.2, 4.4, 4.4)];
+    [accent setFill];
+    [dot fill];
+}
+@end
+
 @interface FanCurveView : NSView
 @property (assign) std::vector<CurvePt> points;
 @property (assign) int currentTemp;
 @property (assign) int currentPct;
+@property (copy) NSString* statusSummary;
 @end
 
 @implementation FanCurveView
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
-    NSBezierPath* bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:10 yRadius:10];
-    [[[NSColor controlBackgroundColor] colorWithAlphaComponent:0.55] setFill];
+    NSBezierPath* bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:11 yRadius:11];
+    [[[NSColor controlBackgroundColor] colorWithAlphaComponent:0.68] setFill];
     [bg fill];
-    [[[NSColor separatorColor] colorWithAlphaComponent:0.25] setStroke];
+    [[[NSColor separatorColor] colorWithAlphaComponent:0.28] setStroke];
     bg.lineWidth = 0.75;
     [bg stroke];
 
-    CGFloat padL = 32, padR = 14, padT = 12, padB = 20;
+    CGFloat padL = 34, padR = 14, padT = 26, padB = 20;
     CGFloat w = b.size.width - padL - padR;
     CGFloat h = b.size.height - padT - padB;
+
+    NSDictionary* titleAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor secondaryLabelColor]
+    };
+    [@"智能温控曲线" drawAtPoint:NSMakePoint(12, b.size.height - 19) withAttributes:titleAttrs];
+
+    if (self.statusSummary.length > 0) {
+        NSDictionary* sumAttrs = @{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor secondaryLabelColor]
+        };
+        NSSize sz = [self.statusSummary sizeWithAttributes:sumAttrs];
+        [self.statusSummary drawAtPoint:NSMakePoint(b.size.width - 12 - sz.width, b.size.height - 19) withAttributes:sumAttrs];
+    }
 
     auto xForTemp = [&](int t) -> CGFloat {
         return padL + std::clamp((t - 30.0) / 65.0, 0.0, 1.0) * w;
@@ -326,10 +593,10 @@ static NSColor* tempColor(int temp) {
         NSBezierPath* line = [NSBezierPath bezierPath];
         [line moveToPoint:NSMakePoint(padL, y)];
         [line lineToPoint:NSMakePoint(padL + w, y)];
-        [[[NSColor separatorColor] colorWithAlphaComponent:0.25] setStroke];
+        [[[NSColor separatorColor] colorWithAlphaComponent:0.22] setStroke];
         line.lineWidth = 0.5;
         [line stroke];
-        [[NSString stringWithFormat:@"%d%%", p] drawAtPoint:NSMakePoint(4, y - 5) withAttributes:attrs];
+        [[NSString stringWithFormat:@"%d%%", p] drawAtPoint:NSMakePoint(5, y - 5) withAttributes:attrs];
     }
 
     for (int t : {40, 60, 80}) {
@@ -337,7 +604,7 @@ static NSColor* tempColor(int temp) {
         NSBezierPath* line = [NSBezierPath bezierPath];
         [line moveToPoint:NSMakePoint(x, padB)];
         [line lineToPoint:NSMakePoint(x, padB + h)];
-        [[[NSColor separatorColor] colorWithAlphaComponent:0.25] setStroke];
+        [[[NSColor separatorColor] colorWithAlphaComponent:0.22] setStroke];
         line.lineWidth = 0.5;
         [line stroke];
         [[NSString stringWithFormat:@"%d°", t] drawAtPoint:NSMakePoint(x - 8, 4) withAttributes:attrs];
@@ -390,6 +657,16 @@ static NSColor* tempColor(int temp) {
     if (self.currentTemp > 0) {
         CGFloat cx = xForTemp(self.currentTemp);
         CGFloat cy = yForPct(self.currentPct);
+
+        NSBezierPath* guide = [NSBezierPath bezierPath];
+        [guide moveToPoint:NSMakePoint(cx, padB)];
+        [guide lineToPoint:NSMakePoint(cx, padB + h)];
+        CGFloat dash[2] = {2.5, 2.5};
+        [guide setLineDash:dash count:2 phase:0.0];
+        [[[NSColor systemGreenColor] colorWithAlphaComponent:0.45] setStroke];
+        guide.lineWidth = 1.0;
+        [guide stroke];
+
         NSBezierPath* halo = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 6, cy - 6, 12, 12)];
         [[[NSColor systemGreenColor] colorWithAlphaComponent:0.28] setFill];
         [halo fill];
@@ -412,26 +689,32 @@ static NSColor* tempColor(int temp) {
 @property (strong) NSView* settingsView;
 @property (strong) NSTextField* daemonBadge;
 
-// Dashboard cards
-@property (strong) FlatCardView* cpuCard;
-@property (strong) NSTextField* cpuMetricLabel;
-@property (strong) NSTextField* cpuSubLabel;
-@property (strong) NSTextField* cpuPctLabel;
+// Dashboard cards (1 Large: CPU + 核显, 2 Small: 独显 + 内存·磁盘)
+@property (strong) MonitorCardView* cpuCard;
+@property (strong) NSTextField* cpuTempLabel;
+@property (strong) NSTextField* cpuFanLabel;
+@property (strong) NSTextField* cpuFanPctLabel;
+@property (strong) NSTextField* cpuLoadLabel;
+@property (strong) SparklineView* cpuSparkline;
+@property (strong) BarMeterView* cpuBar;
+@property (strong) NSTextField* igpuLoadLabel;
+@property (strong) SparklineView* igpuSparkline;
+@property (strong) BarMeterView* igpuBar;
 
-@property (strong) FlatCardView* gpuCard;
-@property (strong) NSTextField* gpuMetricLabel;
-@property (strong) NSTextField* gpuSubLabel;
-@property (strong) NSTextField* gpuPctLabel;
+@property (strong) MonitorCardView* gpuCard;
+@property (strong) NSTextField* gpuTempLabel;
+@property (strong) NSTextField* gpuStateLabel;
+@property (strong) SparklineView* gpuSparkline;
+@property (strong) NSTextField* gpuFanLabel;
+@property (strong) NSTextField* gpuFanPctLabel;
 
-@property (strong) FlatCardView* memCard;
+@property (strong) MonitorCardView* sysResCard;
 @property (strong) NSTextField* memMetricLabel;
-@property (strong) NSTextField* memSubLabel;
 @property (strong) NSTextField* memPctLabel;
-
-@property (strong) FlatCardView* diskCard;
+@property (strong) BarMeterView* memBar;
 @property (strong) NSTextField* diskMetricLabel;
-@property (strong) NSTextField* diskSubLabel;
 @property (strong) NSTextField* diskPctLabel;
+@property (strong) BarMeterView* diskBar;
 
 // Fan controls
 @property (strong) NSSegmentedControl* modeControl;
@@ -442,6 +725,7 @@ static NSColor* tempColor(int temp) {
 @property (strong) NSTextField* fan1ValLabel;
 @property (strong) NSTextField* fan2ValLabel;
 @property (strong) NSButton* linkFansCheck;
+@property (strong) NSTextField* rpmSummaryLabel;
 
 // Settings controls
 @property (strong) NSSegmentedControl* windowModeControl;
@@ -449,6 +733,7 @@ static NSColor* tempColor(int temp) {
 @property (strong) NSButton* mbIconCheck;
 @property (strong) NSButton* mbCpuTempCheck;
 @property (strong) NSButton* mbCpuLoadCheck;
+@property (strong) NSButton* mbIgpuLoadCheck;
 @property (strong) NSButton* mbGpuTempCheck;
 @property (strong) NSButton* mbGpuLoadCheck;
 @property (strong) NSButton* mbFanRpmCheck;
@@ -468,6 +753,7 @@ static NSColor* tempColor(int temp) {
         @"mbShowIcon": @YES,
         @"mbShowCpuTemp": @YES,
         @"mbShowCpuLoad": @NO,
+        @"mbShowIgpuLoad": @NO,
         @"mbShowGpuTemp": @NO,
         @"mbShowGpuLoad": @NO,
         @"mbShowFanRpm": @YES,
@@ -541,36 +827,24 @@ static NSColor* tempColor(int temp) {
     return lbl;
 }
 
-- (void)buildMetricCard:(FlatCardView*)card
-                  title:(NSString*)title
-             symbolName:(NSString*)symbol
-            metricLabel:(NSTextField* __strong *)outMetric
-               subLabel:(NSTextField* __strong *)outSub
-               pctLabel:(NSTextField* __strong *)outPct {
+- (void)addHeaderToCard:(NSView*)card title:(NSString*)title symbol:(NSString*)symbol y:(CGFloat)y {
     NSImage* sym = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:title];
     if (sym) {
         [sym setTemplate:YES];
-        NSImageView* iv = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 48, 14, 14)];
+        NSImageView* iv = [[NSImageView alloc] initWithFrame:NSMakeRect(12, y + 1, 13, 13)];
         iv.image = sym;
         iv.contentTintColor = [NSColor secondaryLabelColor];
         [card addSubview:iv];
     }
-    [card addSubview:[self makeLabel:title frame:NSMakeRect(sym ? 30 : 12, 46, 70, 16) size:12 weight:NSFontWeightSemibold color:[NSColor secondaryLabelColor]]];
-
-    *outMetric = [self makeLabel:@"--" frame:NSMakeRect(96, 42, 130, 22) size:17 weight:NSFontWeightBold color:nil];
-    (*outMetric).alignment = NSTextAlignmentRight;
-    [card addSubview:*outMetric];
-
-    *outSub = [self makeLabel:@"--" frame:NSMakeRect(12, 18, 168, 16) size:11 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]];
-    [card addSubview:*outSub];
-
-    *outPct = [self makeLabel:@"--%" frame:NSMakeRect(182, 18, 44, 16) size:11 weight:NSFontWeightSemibold color:[NSColor labelColor]];
-    (*outPct).alignment = NSTextAlignmentRight;
-    [card addSubview:*outPct];
+    [card addSubview:[self makeLabel:title
+                               frame:NSMakeRect(sym ? 29 : 12, y, 100, 16)
+                                size:11.5
+                              weight:NSFontWeightSemibold
+                               color:[NSColor secondaryLabelColor]]];
 }
 
 - (void)buildMainWindow {
-    NSRect frame = NSMakeRect(0, 0, 520, 560);
+    NSRect frame = NSMakeRect(0, 0, 540, 596);
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
     self.window = [[NSWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
     self.window.title = @"Hardware Hub";
@@ -578,133 +852,237 @@ static NSColor* tempColor(int temp) {
     [self.window center];
 
     self.mainVC = [[NSViewController alloc] init];
-    NSView* root = [[NSView alloc] initWithFrame:frame];
+    NSVisualEffectView* root = [[NSVisualEffectView alloc] initWithFrame:frame];
+    root.material = NSVisualEffectMaterialPopover;
+    root.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    root.state = NSVisualEffectStateFollowsWindowActiveState;
     self.mainVC.view = root;
 
     self.popover = [[NSPopover alloc] init];
     self.popover.behavior = NSPopoverBehaviorTransient;
     self.popover.contentSize = frame.size;
 
-    // Header bar (y: 506..546)
-    NSImageView* appIconView = [[NSImageView alloc] initWithFrame:NSMakeRect(18, 510, 32, 32)];
+    // Header bar (y: 540..596)
+    NSImageView* appIconView = [[NSImageView alloc] initWithFrame:NSMakeRect(18, 551, 30, 30)];
     appIconView.image = [NSApp applicationIconImage];
     appIconView.imageScaling = NSImageScaleProportionallyUpOrDown;
     [root addSubview:appIconView];
 
-    [root addSubview:[self makeLabel:@"Hardware Hub" frame:NSMakeRect(58, 524, 140, 20) size:15 weight:NSFontWeightBold color:nil]];
-    [root addSubview:[self makeLabel:@"系统监控与蓝天温控" frame:NSMakeRect(58, 508, 160, 14) size:11 weight:NSFontWeightRegular color:[NSColor secondaryLabelColor]]];
+    [root addSubview:[self makeLabel:@"Hardware Hub" frame:NSMakeRect(56, 566, 124, 18) size:14 weight:NSFontWeightBold color:nil]];
+    [root addSubview:[self makeLabel:@"macOS 监控与温控" frame:NSMakeRect(56, 549, 124, 14) size:10.5 weight:NSFontWeightRegular color:[NSColor secondaryLabelColor]]];
 
-    self.tabControl = [NSSegmentedControl segmentedControlWithLabels:@[@"监控与温控", @"显示与设置"]
+    self.tabControl = [NSSegmentedControl segmentedControlWithLabels:@[@"监控", @"设置"]
                                                         trackingMode:NSSegmentSwitchTrackingSelectOne
                                                               target:self
                                                               action:@selector(tabChanged:)];
-    self.tabControl.frame = NSMakeRect(216, 512, 176, 26);
+    self.tabControl.frame = NSMakeRect(188, 553, 134, 26);
     self.tabControl.selectedSegment = 0;
     [root addSubview:self.tabControl];
 
-    self.daemonBadge = [self makeLabel:@"● 检测中" frame:NSMakeRect(400, 516, 102, 18) size:11 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]];
+    NSButton* actMonBtn = [NSButton buttonWithTitle:@"活动监视器" target:self action:@selector(openActivityMonitor:)];
+    actMonBtn.frame = NSMakeRect(330, 553, 114, 26);
+    actMonBtn.bezelStyle = NSBezelStyleRounded;
+    actMonBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    NSImage* actSym = [NSImage imageWithSystemSymbolName:@"waveform.path.ecg" accessibilityDescription:@"活动监视器"];
+    if (actSym) {
+        [actSym setTemplate:YES];
+        actMonBtn.image = actSym;
+        actMonBtn.imagePosition = NSImageLeading;
+    }
+    [root addSubview:actMonBtn];
+
+    self.daemonBadge = [self makeLabel:@"● 检测中" frame:NSMakeRect(450, 557, 72, 18) size:11 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]];
     self.daemonBadge.alignment = NSTextAlignmentRight;
     [root addSubview:self.daemonBadge];
 
     // Divider
-    NSBox* sep = [[NSBox alloc] initWithFrame:NSMakeRect(18, 498, 484, 1)];
+    NSBox* sep = [[NSBox alloc] initWithFrame:NSMakeRect(18, 540, 504, 1)];
     sep.boxType = NSBoxSeparator;
     [root addSubview:sep];
 
-    // Tab 1: Dashboard (y: 0..496)
-    self.dashboardView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 496)];
+    // Tab 1: Dashboard (y: 0..540)
+    self.dashboardView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 540, 540)];
     [root addSubview:self.dashboardView];
 
-    // 2x2 Cards (width=236, height=74, gap=12)
-    self.cpuCard = [[FlatCardView alloc] initWithFrame:NSMakeRect(18, 408, 236, 74)];
-    self.cpuCard.barColor = [NSColor systemBlueColor];
-    [self buildMetricCard:self.cpuCard title:@"CPU" symbolName:@"cpu" metricLabel:&_cpuMetricLabel subLabel:&_cpuSubLabel pctLabel:&_cpuPctLabel];
+    // Bento Grid (1 Large + 2 Small, total height 176px: y 350..526)
+    // Large Card (Left): CPU + 核显 (shared package temp)
+    self.cpuCard = [[MonitorCardView alloc] initWithFrame:NSMakeRect(18, 350, 246, 176)];
+    [self addHeaderToCard:self.cpuCard title:@"CPU · 核显" symbol:@"cpu" y:150];
+    NSTextField* pkgBadge = [self makeLabel:@"共享封装" frame:NSMakeRect(156, 150, 78, 16) size:10.5 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]];
+    pkgBadge.alignment = NSTextAlignmentRight;
+    [self.cpuCard addSubview:pkgBadge];
+
+    self.cpuTempLabel = [self makeLabel:@"--°C" frame:NSMakeRect(12, 112, 96, 32) size:26 weight:NSFontWeightBold color:nil];
+    [self.cpuCard addSubview:self.cpuTempLabel];
+    self.cpuFanLabel = [self makeLabel:@"Fan 1 · -- RPM" frame:NSMakeRect(110, 128, 124, 15) size:10.5 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]];
+    self.cpuFanLabel.alignment = NSTextAlignmentRight;
+    [self.cpuCard addSubview:self.cpuFanLabel];
+    self.cpuFanPctLabel = [self makeLabel:@"占空比 --%" frame:NSMakeRect(110, 113, 124, 15) size:10.5 weight:NSFontWeightSemibold color:[NSColor labelColor]];
+    self.cpuFanPctLabel.alignment = NSTextAlignmentRight;
+    [self.cpuCard addSubview:self.cpuFanPctLabel];
+
+    NSBox* innerSep = [[NSBox alloc] initWithFrame:NSMakeRect(12, 105, 222, 1)];
+    innerSep.boxType = NSBoxSeparator;
+    [self.cpuCard addSubview:innerSep];
+
+    // CPU load + sparkline + bar
+    [self.cpuCard addSubview:[self makeLabel:@"CPU 负载" frame:NSMakeRect(12, 83, 66, 15) size:11 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]]];
+    self.cpuLoadLabel = [self makeLabel:@"--%" frame:NSMakeRect(12, 62, 66, 20) size:16 weight:NSFontWeightBold color:nil];
+    [self.cpuCard addSubview:self.cpuLoadLabel];
+    self.cpuSparkline = [[SparklineView alloc] initWithFrame:NSMakeRect(84, 63, 150, 30)];
+    self.cpuSparkline.lineColor = [NSColor systemBlueColor];
+    [self.cpuCard addSubview:self.cpuSparkline];
+    self.cpuBar = [[BarMeterView alloc] initWithFrame:NSMakeRect(12, 54, 222, 4)];
+    self.cpuBar.barColor = [NSColor systemBlueColor];
+    [self.cpuCard addSubview:self.cpuBar];
+
+    // Integrated GPU load + sparkline + bar
+    [self.cpuCard addSubview:[self makeLabel:@"核显负载" frame:NSMakeRect(12, 36, 66, 15) size:11 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]]];
+    self.igpuLoadLabel = [self makeLabel:@"--%" frame:NSMakeRect(12, 15, 66, 20) size:16 weight:NSFontWeightBold color:nil];
+    [self.cpuCard addSubview:self.igpuLoadLabel];
+    self.igpuSparkline = [[SparklineView alloc] initWithFrame:NSMakeRect(84, 16, 150, 30)];
+    self.igpuSparkline.lineColor = [NSColor systemCyanColor];
+    [self.cpuCard addSubview:self.igpuSparkline];
+    self.igpuBar = [[BarMeterView alloc] initWithFrame:NSMakeRect(12, 8, 222, 4)];
+    self.igpuBar.barColor = [NSColor systemCyanColor];
+    [self.cpuCard addSubview:self.igpuBar];
     [self.dashboardView addSubview:self.cpuCard];
 
-    self.gpuCard = [[FlatCardView alloc] initWithFrame:NSMakeRect(266, 408, 236, 74)];
+    // Small Card 1 (Top Right): 独显
+    self.gpuCard = [[MonitorCardView alloc] initWithFrame:NSMakeRect(276, 444, 246, 82)];
     self.gpuCard.barColor = [NSColor systemTealColor];
-    [self buildMetricCard:self.gpuCard title:@"GPU" symbolName:@"display" metricLabel:&_gpuMetricLabel subLabel:&_gpuSubLabel pctLabel:&_gpuPctLabel];
+    self.gpuCard.barInsetY = 21.0;
+    [self addHeaderToCard:self.gpuCard title:@"独显" symbol:@"display" y:59];
+    self.gpuStateLabel = [self makeLabel:@"未启用" frame:NSMakeRect(118, 59, 116, 16) size:10.5 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]];
+    self.gpuStateLabel.alignment = NSTextAlignmentRight;
+    [self.gpuCard addSubview:self.gpuStateLabel];
+    self.gpuTempLabel = [self makeLabel:@"未启用" frame:NSMakeRect(12, 30, 88, 23) size:15.5 weight:NSFontWeightSemibold color:[NSColor secondaryLabelColor]];
+    [self.gpuCard addSubview:self.gpuTempLabel];
+    self.gpuSparkline = [[SparklineView alloc] initWithFrame:NSMakeRect(104, 28, 130, 26)];
+    self.gpuSparkline.lineColor = [NSColor systemTealColor];
+    self.gpuSparkline.inactive = YES;
+    [self.gpuCard addSubview:self.gpuSparkline];
+    self.gpuFanLabel = [self makeLabel:@"Fan 2 · -- RPM" frame:NSMakeRect(12, 5, 168, 14) size:10.5 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]];
+    [self.gpuCard addSubview:self.gpuFanLabel];
+    self.gpuFanPctLabel = [self makeLabel:@"--%" frame:NSMakeRect(184, 5, 50, 14) size:10.5 weight:NSFontWeightSemibold color:[NSColor labelColor]];
+    self.gpuFanPctLabel.alignment = NSTextAlignmentRight;
+    [self.gpuCard addSubview:self.gpuFanPctLabel];
     [self.dashboardView addSubview:self.gpuCard];
 
-    self.memCard = [[FlatCardView alloc] initWithFrame:NSMakeRect(18, 322, 236, 74)];
-    self.memCard.barColor = [NSColor systemIndigoColor];
-    [self buildMetricCard:self.memCard title:@"内存" symbolName:@"memorychip" metricLabel:&_memMetricLabel subLabel:&_memSubLabel pctLabel:&_memPctLabel];
-    [self.dashboardView addSubview:self.memCard];
+    // Small Card 2 (Bottom Right): 内存 · 磁盘
+    self.sysResCard = [[MonitorCardView alloc] initWithFrame:NSMakeRect(276, 350, 246, 82)];
+    NSImage* memSym = [NSImage imageWithSystemSymbolName:@"memorychip" accessibilityDescription:@"内存"];
+    if (memSym) {
+        [memSym setTemplate:YES];
+        NSImageView* miv = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 59, 12, 12)];
+        miv.image = memSym;
+        miv.contentTintColor = [NSColor secondaryLabelColor];
+        [self.sysResCard addSubview:miv];
+    }
+    [self.sysResCard addSubview:[self makeLabel:@"内存" frame:NSMakeRect(28, 57, 36, 15) size:11 weight:NSFontWeightSemibold color:[NSColor secondaryLabelColor]]];
+    self.memMetricLabel = [self makeLabel:@"--" frame:NSMakeRect(66, 57, 124, 15) size:11 weight:NSFontWeightMedium color:nil];
+    self.memMetricLabel.alignment = NSTextAlignmentRight;
+    [self.sysResCard addSubview:self.memMetricLabel];
+    self.memPctLabel = [self makeLabel:@"--%" frame:NSMakeRect(194, 57, 40, 15) size:11 weight:NSFontWeightBold color:nil];
+    self.memPctLabel.alignment = NSTextAlignmentRight;
+    [self.sysResCard addSubview:self.memPctLabel];
+    self.memBar = [[BarMeterView alloc] initWithFrame:NSMakeRect(12, 48, 222, 4)];
+    self.memBar.barColor = [NSColor systemIndigoColor];
+    [self.sysResCard addSubview:self.memBar];
 
-    self.diskCard = [[FlatCardView alloc] initWithFrame:NSMakeRect(266, 322, 236, 74)];
-    self.diskCard.barColor = [NSColor systemGrayColor];
-    [self buildMetricCard:self.diskCard title:@"磁盘" symbolName:@"internaldrive" metricLabel:&_diskMetricLabel subLabel:&_diskSubLabel pctLabel:&_diskPctLabel];
-    [self.dashboardView addSubview:self.diskCard];
+    NSImage* diskSym = [NSImage imageWithSystemSymbolName:@"internaldrive" accessibilityDescription:@"磁盘"];
+    if (diskSym) {
+        [diskSym setTemplate:YES];
+        NSImageView* div = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 23, 12, 12)];
+        div.image = diskSym;
+        div.contentTintColor = [NSColor secondaryLabelColor];
+        [self.sysResCard addSubview:div];
+    }
+    [self.sysResCard addSubview:[self makeLabel:@"磁盘" frame:NSMakeRect(28, 21, 36, 15) size:11 weight:NSFontWeightSemibold color:[NSColor secondaryLabelColor]]];
+    self.diskMetricLabel = [self makeLabel:@"--" frame:NSMakeRect(66, 21, 124, 15) size:11 weight:NSFontWeightMedium color:nil];
+    self.diskMetricLabel.alignment = NSTextAlignmentRight;
+    [self.sysResCard addSubview:self.diskMetricLabel];
+    self.diskPctLabel = [self makeLabel:@"--%" frame:NSMakeRect(194, 21, 40, 15) size:11 weight:NSFontWeightBold color:nil];
+    self.diskPctLabel.alignment = NSTextAlignmentRight;
+    [self.sysResCard addSubview:self.diskPctLabel];
+    self.diskBar = [[BarMeterView alloc] initWithFrame:NSMakeRect(12, 12, 222, 4)];
+    self.diskBar.barColor = [NSColor systemGrayColor];
+    [self.sysResCard addSubview:self.diskBar];
+    [self.dashboardView addSubview:self.sysResCard];
 
     // Mode Control
     self.modeControl = [NSSegmentedControl segmentedControlWithLabels:@[@"EC 自动", @"智能曲线", @"手动无级"]
                                                          trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                target:self
                                                                action:@selector(modeChanged:)];
-    self.modeControl.frame = NSMakeRect(18, 280, 484, 28);
+    self.modeControl.frame = NSMakeRect(18, 310, 504, 28);
     [self.dashboardView addSubview:self.modeControl];
 
     // Fan Curve Graph
-    self.curveView = [[FanCurveView alloc] initWithFrame:NSMakeRect(18, 162, 484, 108)];
+    self.curveView = [[FanCurveView alloc] initWithFrame:NSMakeRect(18, 164, 504, 136)];
     [self.dashboardView addSubview:self.curveView];
 
     // Presets
-    [self.dashboardView addSubview:[self makeLabel:@"曲线预设" frame:NSMakeRect(18, 130, 72, 18) size:12 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]]];
+    [self.dashboardView addSubview:[self makeLabel:@"曲线预设" frame:NSMakeRect(18, 131, 64, 18) size:12 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]]];
     self.presetControl = [NSSegmentedControl segmentedControlWithLabels:@[@"静音优先", @"均衡模式", @"强冷模式"]
-                                                           trackingMode:NSSegmentSwitchTrackingMomentary
+                                                           trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                  target:self
                                                                  action:@selector(presetClicked:)];
-    self.presetControl.frame = NSMakeRect(96, 127, 406, 24);
+    self.presetControl.frame = NSMakeRect(88, 128, 434, 24);
     [self.dashboardView addSubview:self.presetControl];
 
     // Stepless Sliders Card
-    FlatCardView* sliderCard = [[FlatCardView alloc] initWithFrame:NSMakeRect(18, 18, 484, 96)];
+    MonitorCardView* sliderCard = [[MonitorCardView alloc] initWithFrame:NSMakeRect(18, 16, 504, 100)];
     [self.dashboardView addSubview:sliderCard];
 
-    [sliderCard addSubview:[self makeLabel:@"Fan 1 (CPU)" frame:NSMakeRect(14, 66, 90, 18) size:12 weight:NSFontWeightMedium color:nil]];
-    self.fan1Slider = [[NSSlider alloc] initWithFrame:NSMakeRect(108, 64, 312, 22)];
+    [sliderCard addSubview:[self makeLabel:@"Fan 1 (CPU)" frame:NSMakeRect(14, 68, 92, 18) size:12 weight:NSFontWeightMedium color:nil]];
+    self.fan1Slider = [[NSSlider alloc] initWithFrame:NSMakeRect(110, 66, 330, 22)];
     self.fan1Slider.minValue = 0;
     self.fan1Slider.maxValue = 100;
     self.fan1Slider.continuous = YES;
     self.fan1Slider.target = self;
     self.fan1Slider.action = @selector(sliderChanged:);
     [sliderCard addSubview:self.fan1Slider];
-    self.fan1ValLabel = [self makeLabel:@"0%" frame:NSMakeRect(426, 66, 44, 18) size:12 weight:NSFontWeightSemibold color:nil];
+    self.fan1ValLabel = [self makeLabel:@"0%" frame:NSMakeRect(446, 68, 44, 18) size:12 weight:NSFontWeightSemibold color:nil];
     self.fan1ValLabel.alignment = NSTextAlignmentRight;
     [sliderCard addSubview:self.fan1ValLabel];
 
-    [sliderCard addSubview:[self makeLabel:@"Fan 2 (GPU)" frame:NSMakeRect(14, 36, 90, 18) size:12 weight:NSFontWeightMedium color:nil]];
-    self.fan2Slider = [[NSSlider alloc] initWithFrame:NSMakeRect(108, 34, 312, 22)];
+    [sliderCard addSubview:[self makeLabel:@"Fan 2 (副扇)" frame:NSMakeRect(14, 38, 92, 18) size:12 weight:NSFontWeightMedium color:nil]];
+    self.fan2Slider = [[NSSlider alloc] initWithFrame:NSMakeRect(110, 36, 330, 22)];
     self.fan2Slider.minValue = 0;
     self.fan2Slider.maxValue = 100;
     self.fan2Slider.continuous = YES;
     self.fan2Slider.target = self;
     self.fan2Slider.action = @selector(sliderChanged:);
     [sliderCard addSubview:self.fan2Slider];
-    self.fan2ValLabel = [self makeLabel:@"0%" frame:NSMakeRect(426, 36, 44, 18) size:12 weight:NSFontWeightSemibold color:nil];
+    self.fan2ValLabel = [self makeLabel:@"0%" frame:NSMakeRect(446, 38, 44, 18) size:12 weight:NSFontWeightSemibold color:nil];
     self.fan2ValLabel.alignment = NSTextAlignmentRight;
     [sliderCard addSubview:self.fan2ValLabel];
 
     self.linkFansCheck = [NSButton checkboxWithTitle:@"双风扇同步无级调节" target:nil action:nil];
-    self.linkFansCheck.frame = NSMakeRect(14, 8, 180, 20);
+    self.linkFansCheck.frame = NSMakeRect(14, 10, 176, 20);
     self.linkFansCheck.font = [NSFont systemFontOfSize:12];
     self.linkFansCheck.state = NSControlStateValueOn;
     [sliderCard addSubview:self.linkFansCheck];
 
+    self.rpmSummaryLabel = [self makeLabel:@"双扇实时 -- / -- RPM" frame:NSMakeRect(220, 11, 270, 16) size:11 weight:NSFontWeightRegular color:[NSColor secondaryLabelColor]];
+    self.rpmSummaryLabel.alignment = NSTextAlignmentRight;
+    [sliderCard addSubview:self.rpmSummaryLabel];
+
     // Tab 2: Settings (hidden initially)
-    self.settingsView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 496)];
+    self.settingsView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 540, 540)];
     self.settingsView.hidden = YES;
     [root addSubview:self.settingsView];
 
     // Refresh Rate Card
-    FlatCardView* rateCard = [[FlatCardView alloc] initWithFrame:NSMakeRect(18, 404, 484, 78)];
+    MonitorCardView* rateCard = [[MonitorCardView alloc] initWithFrame:NSMakeRect(18, 446, 504, 80)];
     [self.settingsView addSubview:rateCard];
-    [rateCard addSubview:[self makeLabel:@"数据刷新频率" frame:NSMakeRect(14, 48, 200, 18) size:13 weight:NSFontWeightSemibold color:nil]];
+    [rateCard addSubview:[self makeLabel:@"数据刷新频率" frame:NSMakeRect(14, 50, 200, 18) size:13 weight:NSFontWeightSemibold color:nil]];
     self.intervalControl = [NSSegmentedControl segmentedControlWithLabels:@[@"0.5s", @"1.0s", @"1.5s", @"2.0s", @"3.0s", @"5.0s"]
                                                              trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                    target:self
                                                                    action:@selector(intervalChanged:)];
-    self.intervalControl.frame = NSMakeRect(14, 14, 456, 26);
+    self.intervalControl.frame = NSMakeRect(14, 15, 476, 26);
     double curInt = [[NSUserDefaults standardUserDefaults] doubleForKey:@"refreshInterval"];
     NSArray* vals = @[@0.5, @1.0, @1.5, @2.0, @3.0, @5.0];
     NSInteger selIdx = 2;
@@ -715,9 +1093,9 @@ static NSColor* tempColor(int temp) {
     [rateCard addSubview:self.intervalControl];
 
     // Menu Bar Elements Card
-    FlatCardView* mbCard = [[FlatCardView alloc] initWithFrame:NSMakeRect(18, 204, 484, 186)];
+    MonitorCardView* mbCard = [[MonitorCardView alloc] initWithFrame:NSMakeRect(18, 234, 504, 200)];
     [self.settingsView addSubview:mbCard];
-    [mbCard addSubview:[self makeLabel:@"菜单栏显示元素" frame:NSMakeRect(14, 156, 200, 18) size:13 weight:NSFontWeightSemibold color:nil]];
+    [mbCard addSubview:[self makeLabel:@"菜单栏显示元素" frame:NSMakeRect(14, 170, 200, 18) size:13 weight:NSFontWeightSemibold color:nil]];
 
     auto makeCheck = [&](NSString* title, NSString* key, NSRect r) -> NSButton* {
         NSButton* cb = [NSButton checkboxWithTitle:title target:self action:@selector(menuBarSettingChanged:)];
@@ -728,26 +1106,27 @@ static NSColor* tempColor(int temp) {
         return cb;
     };
 
-    self.mbIconCheck    = makeCheck(@"四方块图标", @"mbShowIcon",    NSMakeRect(16, 122, 180, 22));
-    self.mbCpuTempCheck = makeCheck(@"CPU 温度",   @"mbShowCpuTemp", NSMakeRect(250, 122, 180, 22));
-    self.mbCpuLoadCheck = makeCheck(@"CPU 占用率", @"mbShowCpuLoad", NSMakeRect(16, 92, 180, 22));
-    self.mbGpuTempCheck = makeCheck(@"GPU 温度",   @"mbShowGpuTemp", NSMakeRect(250, 92, 180, 22));
-    self.mbGpuLoadCheck = makeCheck(@"GPU 占用率", @"mbShowGpuLoad", NSMakeRect(16, 62, 180, 22));
-    self.mbFanRpmCheck  = makeCheck(@"风扇转速 (RPM)", @"mbShowFanRpm", NSMakeRect(250, 62, 180, 22));
-    self.mbMemCheck     = makeCheck(@"内存占用",   @"mbShowMem",     NSMakeRect(16, 32, 180, 22));
-    self.mbDiskCheck    = makeCheck(@"磁盘占用",   @"mbShowDisk",    NSMakeRect(250, 32, 180, 22));
+    self.mbIconCheck     = makeCheck(@"四方块图标",     @"mbShowIcon",     NSMakeRect(16, 138, 200, 22));
+    self.mbCpuTempCheck  = makeCheck(@"CPU 温度",       @"mbShowCpuTemp",  NSMakeRect(260, 138, 200, 22));
+    self.mbCpuLoadCheck  = makeCheck(@"CPU 占用率",     @"mbShowCpuLoad",  NSMakeRect(16, 110, 200, 22));
+    self.mbIgpuLoadCheck = makeCheck(@"核显占用率",     @"mbShowIgpuLoad", NSMakeRect(260, 110, 200, 22));
+    self.mbGpuTempCheck  = makeCheck(@"独显温度",       @"mbShowGpuTemp",  NSMakeRect(16, 82, 200, 22));
+    self.mbGpuLoadCheck  = makeCheck(@"独显占用率",     @"mbShowGpuLoad",  NSMakeRect(260, 82, 200, 22));
+    self.mbFanRpmCheck   = makeCheck(@"风扇转速 (RPM)", @"mbShowFanRpm",   NSMakeRect(16, 54, 200, 22));
+    self.mbMemCheck      = makeCheck(@"内存占用",       @"mbShowMem",      NSMakeRect(260, 54, 200, 22));
+    self.mbDiskCheck     = makeCheck(@"磁盘占用",       @"mbShowDisk",     NSMakeRect(16, 26, 200, 22));
 
     // Startup & Window Mode Card
-    FlatCardView* sysCard = [[FlatCardView alloc] initWithFrame:NSMakeRect(18, 74, 484, 116)];
+    MonitorCardView* sysCard = [[MonitorCardView alloc] initWithFrame:NSMakeRect(18, 102, 504, 120)];
     [self.settingsView addSubview:sysCard];
-    [sysCard addSubview:[self makeLabel:@"窗口与启动" frame:NSMakeRect(14, 86, 200, 18) size:13 weight:NSFontWeightSemibold color:nil]];
+    [sysCard addSubview:[self makeLabel:@"窗口与系统" frame:NSMakeRect(14, 90, 200, 18) size:13 weight:NSFontWeightSemibold color:nil]];
 
-    [sysCard addSubview:[self makeLabel:@"界面形态" frame:NSMakeRect(16, 54, 72, 18) size:12 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]]];
+    [sysCard addSubview:[self makeLabel:@"界面形态" frame:NSMakeRect(16, 56, 72, 18) size:12 weight:NSFontWeightMedium color:[NSColor secondaryLabelColor]]];
     self.windowModeControl = [NSSegmentedControl segmentedControlWithLabels:@[@"普通窗口", @"菜单栏弹窗"]
                                                                trackingMode:NSSegmentSwitchTrackingSelectOne
                                                                      target:self
                                                                      action:@selector(windowModeChanged:)];
-    self.windowModeControl.frame = NSMakeRect(94, 50, 220, 26);
+    self.windowModeControl.frame = NSMakeRect(96, 52, 220, 26);
     self.windowModeControl.selectedSegment = [[NSUserDefaults standardUserDefaults] integerForKey:@"windowMode"] == 1 ? 1 : 0;
     [sysCard addSubview:self.windowModeControl];
 
@@ -758,7 +1137,7 @@ static NSColor* tempColor(int temp) {
     [sysCard addSubview:self.launchAtLoginCheck];
 
     NSButton* quitBtn = [NSButton buttonWithTitle:@"完全退出" target:self action:@selector(quitApp:)];
-    quitBtn.frame = NSMakeRect(360, 14, 108, 26);
+    quitBtn.frame = NSMakeRect(380, 14, 108, 26);
     [sysCard addSubview:quitBtn];
 
     [self attachMainViewToCurrentMode];
@@ -833,6 +1212,19 @@ static NSColor* tempColor(int temp) {
     self.settingsView.hidden = isDash;
 }
 
+- (void)openActivityMonitor:(id)sender {
+    (void)sender;
+    NSURL* appURL = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:@"com.apple.ActivityMonitor"];
+    if (!appURL) {
+        appURL = [NSURL fileURLWithPath:@"/System/Applications/Utilities/Activity Monitor.app"];
+    }
+    if (appURL) {
+        NSWorkspaceOpenConfiguration* cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = YES;
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:appURL configuration:cfg completionHandler:nil];
+    }
+}
+
 - (void)updateMenuBarWithTelemetry:(const SystemTelemetry&)st {
     if (!self.statusItem.button) return;
     NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
@@ -849,12 +1241,22 @@ static NSColor* tempColor(int temp) {
         self.statusItem.button.image = nil;
     }
 
+    int gpuT = (st.dgpuTemp > 0) ? st.dgpuTemp : st.gpuTemp;
+    bool dgpuActive = (st.dgpuPresent || gpuT > 0 || st.dgpuUsagePct > 0);
+
     NSMutableArray* parts = [NSMutableArray array];
     if ([ud boolForKey:@"mbShowCpuTemp"]) [parts addObject:[NSString stringWithFormat:@"%d°C", st.cpuTemp]];
     if ([ud boolForKey:@"mbShowCpuLoad"]) [parts addObject:[NSString stringWithFormat:@"CPU %.0f%%", st.cpuUsagePct]];
-    int gpuT = (st.dgpuTemp > 0) ? st.dgpuTemp : st.gpuTemp;
-    if ([ud boolForKey:@"mbShowGpuTemp"]) [parts addObject:[NSString stringWithFormat:@"GPU %d°C", gpuT]];
-    if ([ud boolForKey:@"mbShowGpuLoad"]) [parts addObject:[NSString stringWithFormat:@"U%d%%/N%d%%", st.igpuUsagePct, st.dgpuUsagePct]];
+    if ([ud boolForKey:@"mbShowIgpuLoad"]) [parts addObject:[NSString stringWithFormat:@"核显 %d%%", st.igpuUsagePct]];
+    if ([ud boolForKey:@"mbShowGpuTemp"]) {
+        if (!dgpuActive) [parts addObject:@"独显未启用"];
+        else if (gpuT > 0) [parts addObject:[NSString stringWithFormat:@"独显 %d°C", gpuT]];
+        else [parts addObject:@"独显待机"];
+    }
+    if ([ud boolForKey:@"mbShowGpuLoad"]) {
+        if (!dgpuActive) [parts addObject:@"独显 未启用"];
+        else [parts addObject:[NSString stringWithFormat:@"独显 %d%%", st.dgpuUsagePct]];
+    }
     if ([ud boolForKey:@"mbShowFanRpm"])  [parts addObject:[NSString stringWithFormat:@"%d RPM", st.f1Rpm]];
     if ([ud boolForKey:@"mbShowMem"])     [parts addObject:[NSString stringWithFormat:@"Mem %d%%", st.memUsagePct]];
     if ([ud boolForKey:@"mbShowDisk"])    [parts addObject:[NSString stringWithFormat:@"Disk %d%%", st.diskUsagePct]];
@@ -871,46 +1273,89 @@ static NSColor* tempColor(int temp) {
     SystemTelemetry st = queryAllTelemetry();
     [self updateMenuBarWithTelemetry:st];
 
-    // CPU Card
-    self.cpuMetricLabel.stringValue = [NSString stringWithFormat:@"%d°C · %.0f%%", st.cpuTemp, st.cpuUsagePct];
-    self.cpuMetricLabel.textColor = tempColor(st.cpuTemp);
-    self.cpuSubLabel.stringValue = [NSString stringWithFormat:@"Fan1: %d RPM", st.f1Rpm];
-    self.cpuPctLabel.stringValue = [NSString stringWithFormat:@"%d%%", st.f1Pct];
-    self.cpuCard.barFraction = st.cpuUsagePct / 100.0;
-    [self.cpuCard setNeedsDisplay:YES];
+    // Large Card: CPU + 核显 (shared package temp)
+    self.cpuTempLabel.stringValue = (st.cpuTemp > 0) ? [NSString stringWithFormat:@"%d°C", st.cpuTemp] : @"--°C";
+    self.cpuTempLabel.textColor = tempColor(st.cpuTemp);
+    self.cpuFanLabel.stringValue = [NSString stringWithFormat:@"Fan 1 · %d RPM", st.f1Rpm];
+    self.cpuFanPctLabel.stringValue = [NSString stringWithFormat:@"占空比 %d%%", st.f1Pct];
 
-    // GPU Card
+    self.cpuLoadLabel.stringValue = [NSString stringWithFormat:@"%.0f%%", st.cpuUsagePct];
+    [self.cpuSparkline pushValue:st.cpuUsagePct / 100.0];
+    self.cpuBar.fraction = st.cpuUsagePct / 100.0;
+    [self.cpuBar setNeedsDisplay:YES];
+
+    self.igpuLoadLabel.stringValue = [NSString stringWithFormat:@"%d%%", st.igpuUsagePct];
+    [self.igpuSparkline pushValue:st.igpuUsagePct / 100.0];
+    self.igpuBar.fraction = st.igpuUsagePct / 100.0;
+    [self.igpuBar setNeedsDisplay:YES];
+
+    // Small Card 1: 独显
     int shownGpuT = (st.dgpuTemp > 0) ? st.dgpuTemp : st.gpuTemp;
-    self.gpuMetricLabel.stringValue = [NSString stringWithFormat:@"%d°C · U%d%%/N%d%%", shownGpuT, st.igpuUsagePct, st.dgpuUsagePct];
-    self.gpuMetricLabel.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightBold];
-    self.gpuMetricLabel.textColor = tempColor(shownGpuT);
-    self.gpuSubLabel.stringValue = [NSString stringWithFormat:@"Fan2: %d RPM", st.f2Rpm];
-    self.gpuPctLabel.stringValue = [NSString stringWithFormat:@"%d%%", st.f2Pct];
-    self.gpuCard.barFraction = std::max(st.igpuUsagePct, st.dgpuUsagePct) / 100.0;
+    bool dgpuEnabled = (st.dgpuPresent || shownGpuT > 0 || st.dgpuUsagePct > 0);
+    if (!dgpuEnabled) {
+        self.gpuStateLabel.stringValue = @"未启用";
+        self.gpuStateLabel.textColor = [NSColor secondaryLabelColor];
+        self.gpuTempLabel.stringValue = @"未启用";
+        self.gpuTempLabel.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightSemibold];
+        self.gpuTempLabel.textColor = [NSColor secondaryLabelColor];
+        self.gpuSparkline.inactive = YES;
+        [self.gpuSparkline clearValues];
+        self.gpuCard.barFraction = 0.0;
+    } else {
+        self.gpuStateLabel.stringValue = (shownGpuT > 0 || st.dgpuUsagePct > 0)
+            ? [NSString stringWithFormat:@"负载 %d%%", st.dgpuUsagePct]
+            : @"已启用 · 待机";
+        self.gpuStateLabel.textColor = [NSColor secondaryLabelColor];
+        if (shownGpuT > 0) {
+            self.gpuTempLabel.stringValue = [NSString stringWithFormat:@"%d°C", shownGpuT];
+            self.gpuTempLabel.font = [NSFont monospacedDigitSystemFontOfSize:19 weight:NSFontWeightBold];
+            self.gpuTempLabel.textColor = tempColor(shownGpuT);
+        } else {
+            self.gpuTempLabel.stringValue = @"待机";
+            self.gpuTempLabel.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightSemibold];
+            self.gpuTempLabel.textColor = [NSColor labelColor];
+        }
+        self.gpuSparkline.inactive = NO;
+        [self.gpuSparkline pushValue:st.dgpuUsagePct / 100.0];
+        self.gpuCard.barFraction = st.dgpuUsagePct / 100.0;
+    }
+    self.gpuFanLabel.stringValue = [NSString stringWithFormat:@"Fan 2 · %d RPM", st.f2Rpm];
+    self.gpuFanPctLabel.stringValue = [NSString stringWithFormat:@"%d%%", st.f2Pct];
     [self.gpuCard setNeedsDisplay:YES];
 
-    // Memory Card
+    // Small Card 2: 内存 · 磁盘
     self.memMetricLabel.stringValue = [NSString stringWithFormat:@"%.1f / %.0f GB", st.memUsedGB, st.memTotalGB];
-    self.memSubLabel.stringValue = @"物理与压缩内存";
     self.memPctLabel.stringValue = [NSString stringWithFormat:@"%d%%", st.memUsagePct];
-    self.memCard.barFraction = st.memUsagePct / 100.0;
-    [self.memCard setNeedsDisplay:YES];
+    self.memBar.fraction = st.memUsagePct / 100.0;
+    [self.memBar setNeedsDisplay:YES];
 
-    // Disk Card
     self.diskMetricLabel.stringValue = [NSString stringWithFormat:@"%.0f / %.0f GB", st.diskUsedGB, st.diskTotalGB];
-    self.diskSubLabel.stringValue = @"系统卷 (/)";
     self.diskPctLabel.stringValue = [NSString stringWithFormat:@"%d%%", st.diskUsagePct];
-    self.diskCard.barFraction = st.diskUsagePct / 100.0;
-    [self.diskCard setNeedsDisplay:YES];
+    self.diskBar.fraction = st.diskUsagePct / 100.0;
+    [self.diskBar setNeedsDisplay:YES];
 
     // Curve
+    int curveTemp = std::max({st.cpuTemp, st.gpuTemp, st.dgpuTemp});
     self.curveView.points = st.curve;
-    self.curveView.currentTemp = std::max(st.cpuTemp, st.gpuTemp);
+    self.curveView.currentTemp = curveTemp;
     self.curveView.currentPct = st.f1Pct;
+    if (st.mode == "auto") {
+        self.curveView.statusSummary = @"EC 固件接管";
+    } else if (st.mode == "manual") {
+        self.curveView.statusSummary = [NSString stringWithFormat:@"手动固定 %d%% / %d%%", st.man1, st.man2];
+    } else {
+        int expectedPct = evalCurveLocal(st.curve, curveTemp);
+        self.curveView.statusSummary = [NSString stringWithFormat:@"当前 %d°C → 曲线目标 %d%%", curveTemp, expectedPct];
+    }
     [self.curveView setNeedsDisplay:YES];
 
+    NSInteger presetIdx = matchingPresetIndex(st.curve);
+    self.presetControl.selectedSegment = presetIdx;
+
+    self.rpmSummaryLabel.stringValue = [NSString stringWithFormat:@"实时转速 %d / %d RPM", st.f1Rpm, st.f2Rpm];
+
     if (st.daemonConnected) {
-        self.daemonBadge.stringValue = @"● 服务已连接";
+        self.daemonBadge.stringValue = @"● 已连接";
         self.daemonBadge.textColor = [NSColor systemGreenColor];
         if (st.mode == "auto") self.modeControl.selectedSegment = 0;
         else if (st.mode == "curve") self.modeControl.selectedSegment = 1;
@@ -925,7 +1370,7 @@ static NSColor* tempColor(int temp) {
             self.fan2ValLabel.stringValue = [NSString stringWithFormat:@"%d%%", p2];
         }
     } else {
-        self.daemonBadge.stringValue = @"● 未安装服务";
+        self.daemonBadge.stringValue = @"● 未连接";
         self.daemonBadge.textColor = [NSColor systemOrangeColor];
     }
 }
@@ -965,7 +1410,7 @@ static NSColor* tempColor(int temp) {
 
 - (void)presetClicked:(NSSegmentedControl*)sender {
     NSInteger idx = sender.selectedSegment;
-    if (idx == 0) sendDaemonCmd("SETCURVE 48:0,55:22,65:40,75:65,85:100");
+    if (idx == 0) sendDaemonCmd("SETCURVE 40:12,58:18,68:28,76:50,85:90");
     else if (idx == 1) sendDaemonCmd("SETCURVE 42:20,55:35,65:55,75:80,85:100");
     else if (idx == 2) sendDaemonCmd("SETCURVE 35:35,50:55,65:80,75:100");
     [self refreshUI];
@@ -984,8 +1429,9 @@ static NSColor* tempColor(int temp) {
     NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
     if (sender == self.mbIconCheck)    [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowIcon"];
     if (sender == self.mbCpuTempCheck) [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowCpuTemp"];
-    if (sender == self.mbCpuLoadCheck) [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowCpuLoad"];
-    if (sender == self.mbGpuTempCheck) [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowGpuTemp"];
+    if (sender == self.mbCpuLoadCheck)  [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowCpuLoad"];
+    if (sender == self.mbIgpuLoadCheck) [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowIgpuLoad"];
+    if (sender == self.mbGpuTempCheck)  [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowGpuTemp"];
     if (sender == self.mbGpuLoadCheck) [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowGpuLoad"];
     if (sender == self.mbFanRpmCheck)  [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowFanRpm"];
     if (sender == self.mbMemCheck)     [ud setBool:(sender.state == NSControlStateValueOn) forKey:@"mbShowMem"];
@@ -1007,6 +1453,7 @@ static NSColor* tempColor(int temp) {
 int main(int argc, const char* argv[]) {
     (void)argc;
     (void)argv;
+    std::signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
         NSApplication* app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];

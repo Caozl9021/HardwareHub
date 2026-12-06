@@ -44,11 +44,11 @@ struct Config {
     int manualFan1 = 30;
     int manualFan2 = 30;
     std::vector<CurvePoint> curve = {
-        {48, 0},
-        {55, 22},
-        {65, 40},
-        {75, 65},
-        {85, 100}
+        {40, 12},
+        {58, 18},
+        {68, 28},
+        {76, 50},
+        {85, 90}
     };
 };
 
@@ -173,12 +173,14 @@ static std::string formatStatusLine(io_service_t svc, const Config& cfg) {
     uint32_t f2duty = readUInt32Prop(svc, CFSTR("DEVT_Fan2Duty"));
     uint32_t t1 = readUInt32Prop(svc, CFSTR("CPU_Temp1"));
     uint32_t t2 = readUInt32Prop(svc, CFSTR("DEVT_Fan2Temp"));
+    uint32_t g1 = readUInt32Prop(svc, CFSTR("GPU_Temp1"));
+    uint32_t cpuT = std::max(t1, t2);
 
     const char* modeStr = (cfg.mode == Mode::Auto) ? "auto" : (cfg.mode == Mode::Manual ? "manual" : "curve");
     std::ostringstream oss;
     oss << "OK mode=" << modeStr
-        << " cpu_t=" << t1
-        << " gpu_t=" << t2
+        << " cpu_t=" << cpuT
+        << " gpu_t=" << g1
         << " f1_rpm=" << f1rpm
         << " f2_rpm=" << f2rpm
         << " f1_pct=" << dutyToPct(f1duty)
@@ -194,7 +196,46 @@ static std::string formatStatusLine(io_service_t svc, const Config& cfg) {
     return oss.str();
 }
 
-static void applyMode(io_service_t svc, const Config& cfg, int& lastAppliedPct1, int& lastAppliedPct2, int& peakTemp) {
+struct CurveFilter {
+    static constexpr size_t kWindowSize = 3; // ~4.5s sliding average at 1.5s poll interval
+    static constexpr int kEmergencyTemp = 92;
+
+    int samples[kWindowSize] = {};
+    size_t count = 0;
+    size_t nextIdx = 0;
+    int peakTemp = 0;
+
+    void reset() {
+        count = 0;
+        nextIdx = 0;
+        peakTemp = 0;
+    }
+
+    int update(int curTemp, bool recordSample) {
+        if (recordSample || count == 0) {
+            samples[nextIdx] = curTemp;
+            nextIdx = (nextIdx + 1) % kWindowSize;
+            if (count < kWindowSize) ++count;
+        }
+
+        int sum = 0;
+        for (size_t i = 0; i < count; ++i) {
+            sum += samples[i];
+        }
+        int smoothed = (sum + static_cast<int>(count) / 2) / static_cast<int>(count);
+        int effective = (curTemp >= kEmergencyTemp) ? std::max(curTemp, smoothed) : smoothed;
+
+        if (effective > peakTemp) {
+            peakTemp = effective;
+        } else if (effective < peakTemp - 2) {
+            peakTemp = effective + 2;
+        }
+        return peakTemp;
+    }
+};
+
+static void applyMode(io_service_t svc, const Config& cfg, int& lastAppliedPct1, int& lastAppliedPct2,
+                      CurveFilter& filter, bool recordSample) {
     if (cfg.mode == Mode::Auto) {
         if (lastAppliedPct1 != -2) {
             setNumberProp(svc, CFSTR("SetAuto"), 0x0F);
@@ -214,18 +255,13 @@ static void applyMode(io_service_t svc, const Config& cfg, int& lastAppliedPct1,
         return;
     }
 
-    // Curve mode: stepless linear interpolation with 2C downward hysteresis
+    // Curve mode: sliding-window spike filter + 2C downward hysteresis + stepless interpolation
     int t1 = static_cast<int>(readUInt32Prop(svc, CFSTR("CPU_Temp1")));
     int t2 = static_cast<int>(readUInt32Prop(svc, CFSTR("DEVT_Fan2Temp")));
     int curTemp = std::max(t1, t2);
+    int evalTemp = filter.update(curTemp, recordSample);
 
-    if (curTemp > peakTemp) {
-        peakTemp = curTemp;
-    } else if (curTemp < peakTemp - 2) {
-        peakTemp = curTemp + 2;
-    }
-
-    int targetPct = evalCurveStepless(cfg.curve, peakTemp);
+    int targetPct = evalCurveStepless(cfg.curve, evalTemp);
     if (std::abs(targetPct - lastAppliedPct1) >= 1) {
         uint32_t d = pctToDuty(targetPct);
         uint32_t packed = d | (d << 8);
@@ -272,10 +308,10 @@ int main() {
 
     int lastPct1 = -1;
     int lastPct2 = -1;
-    int peakTemp = 0;
+    CurveFilter filter;
 
     while (gRunning) {
-        applyMode(svc, cfg, lastPct1, lastPct2, peakTemp);
+        applyMode(svc, cfg, lastPct1, lastPct2, filter, true);
 
         // Poll socket for up to 1.5s
         for (int i = 0; i < 15 && gRunning; ++i) {
@@ -286,6 +322,12 @@ int main() {
             if (select(srv + 1, &rfds, nullptr, nullptr, &tv) > 0) {
                 int cli = accept(srv, nullptr, nullptr);
                 if (cli >= 0) {
+                    int flags = fcntl(cli, F_GETFL, 0);
+                    if (flags >= 0) {
+                        fcntl(cli, F_SETFL, flags & ~O_NONBLOCK);
+                    }
+                    timeval cliTv{0, 200000}; // 200ms read timeout
+                    setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &cliTv, sizeof(cliTv));
                     char buf[512];
                     ssize_t n = read(cli, buf, sizeof(buf) - 1);
                     if (n > 0) {
@@ -303,15 +345,16 @@ int main() {
                         } else if (op == "AUTO") {
                             cfg.mode = Mode::Auto;
                             lastPct1 = -1;
-                            applyMode(svc, cfg, lastPct1, lastPct2, peakTemp);
+                            filter.reset();
+                            applyMode(svc, cfg, lastPct1, lastPct2, filter, false);
                             saveConfig(cfg);
                             std::string resp = formatStatusLine(svc, cfg);
                             write(cli, resp.data(), resp.size());
                         } else if (op == "CURVE") {
                             cfg.mode = Mode::Curve;
                             lastPct1 = -1;
-                            peakTemp = 0;
-                            applyMode(svc, cfg, lastPct1, lastPct2, peakTemp);
+                            filter.reset();
+                            applyMode(svc, cfg, lastPct1, lastPct2, filter, true);
                             saveConfig(cfg);
                             std::string resp = formatStatusLine(svc, cfg);
                             write(cli, resp.data(), resp.size());
@@ -323,7 +366,8 @@ int main() {
                                 cfg.manualFan1 = std::clamp(p1, 0, 100);
                                 cfg.manualFan2 = std::clamp(p2, 0, 100);
                                 lastPct1 = -1;
-                                applyMode(svc, cfg, lastPct1, lastPct2, peakTemp);
+                                filter.reset();
+                                applyMode(svc, cfg, lastPct1, lastPct2, filter, false);
                                 saveConfig(cfg);
                                 std::string resp = formatStatusLine(svc, cfg);
                                 write(cli, resp.data(), resp.size());
@@ -352,8 +396,8 @@ int main() {
                                     cfg.curve = pts;
                                     cfg.mode = Mode::Curve;
                                     lastPct1 = -1;
-                                    peakTemp = 0;
-                                    applyMode(svc, cfg, lastPct1, lastPct2, peakTemp);
+                                    filter.peakTemp = 0;
+                                    applyMode(svc, cfg, lastPct1, lastPct2, filter, false);
                                     saveConfig(cfg);
                                     std::string resp = formatStatusLine(svc, cfg);
                                     write(cli, resp.data(), resp.size());

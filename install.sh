@@ -34,10 +34,17 @@ chmod 755 /usr/local/bin/hardwarehubd /usr/local/bin/hardwarehub
 
 echo "==> 配置开机自启 LaunchDaemon..."
 launchctl bootout system/com.hardwarehub.daemon 2>/dev/null || true
+sleep 1
 cp "$ROOT_DIR/daemon/com.hardwarehub.daemon.plist" /Library/LaunchDaemons/com.hardwarehub.daemon.plist
 chown root:wheel /Library/LaunchDaemons/com.hardwarehub.daemon.plist
 chmod 644 /Library/LaunchDaemons/com.hardwarehub.daemon.plist
-launchctl bootstrap system /Library/LaunchDaemons/com.hardwarehub.daemon.plist
+plutil -lint /Library/LaunchDaemons/com.hardwarehub.daemon.plist
+launchctl enable system/com.hardwarehub.daemon 2>/dev/null || true
+if ! launchctl bootstrap system /Library/LaunchDaemons/com.hardwarehub.daemon.plist 2>/dev/null; then
+    sleep 1
+    launchctl bootstrap system /Library/LaunchDaemons/com.hardwarehub.daemon.plist 2>/dev/null || true
+fi
+launchctl kickstart -k system/com.hardwarehub.daemon
 
 echo "==> 安装 /Applications/Hardware Hub.app..."
 killall HardwareHub 2>/dev/null || true
